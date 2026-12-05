@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.piggymetrics.gateway.integration.se4.support.Se4IntegrationEnvironment;
 import com.piggymetrics.gateway.integration.se4.support.Se4IntegrationEnvironment.HttpResponse;
 import com.piggymetrics.gateway.integration.se4.support.TestCaseId;
+import eu.rekawek.toxiproxy.model.ToxicDirection;
+import eu.rekawek.toxiproxy.model.toxic.Latency;
 import org.bson.Document;
 import org.junit.AfterClass;
 import org.junit.Before;
@@ -242,6 +244,135 @@ public class Se4GatewayAccountIntegrationTest {
 				"title", "amount", "currency", "period", "icon"));
 		assertEquals("Cada item de incomes debe respetar los campos del contrato",
 				expectedItemFields, fieldNamesOf(providerJson.get("incomes").get(0)));
+	}
+
+	/**
+	 * TC-07 — Inyección de fallo: proveedor falla (Account Service detenido).
+	 * Detiene el contenedor real de Account Service antes de enviar GET /accounts/demo al Gateway.
+	 * Captura código HTTP, cuerpo, duración y evidencia en los logs del Gateway.
+	 */
+	@TestCaseId("TC-07")
+	@Test
+	public void tc07_shouldReportProviderFailureWhenAccountServiceIsStopped() throws Exception {
+		try {
+			env.stopAccountService();
+			assertFalse("El contenedor de Account Service debe estar detenido antes de enviar la solicitud",
+					env.isAccountServiceRunning());
+
+			HttpResponse response = env.sendToGateway("GET", "/accounts/demo", null, 30_000);
+			String gatewayLogs = waitForLogContaining(env::getGatewayLogs, response.traceId, 5_000);
+
+			System.out.printf("[TC-07] Provider stopped -> status=%d duration=%dms traceId=%s body=%s%n",
+					response.statusCode, response.durationMs, response.traceId, response.body);
+			System.out.println("[TC-07] Gateway log evidence for traceId " + response.traceId + ":\n"
+					+ extractMatchingLines(gatewayLogs, response.traceId));
+
+			// 1. La solicitud no debe devolver datos de la cuenta
+			assertTrue("Gateway debe retornar error 5xx cuando Account Service está detenido (observado: "
+					+ response.statusCode + ")", response.statusCode >= 500);
+			assertFalse("La respuesta de error no debe contener datos de la cuenta demo",
+					response.body.contains("\"demo note\"") || response.body.contains("\"Salary\""));
+
+			// 2. El fallo debe detectarse dentro del tiempo límite configurado en Gateway (~20 s)
+			assertTrue("El Gateway debe reportar el fallo dentro del timeout configurado (duración: "
+					+ response.durationMs + "ms)", response.durationMs < 25_000L);
+
+			// 3. Evidencia en los logs del Gateway (error de enrutamiento/conexión)
+			assertTrue("Gateway debe registrar el traceId del fallo en sus logs",
+					gatewayLogs.contains(response.traceId));
+		} finally {
+			// Restaurar el contenedor para mantener aislamiento con las pruebas posteriores
+			env.ensureAccountServiceRunning();
+		}
+	}
+
+	/**
+	 * TC-08 — Inyección de fallo: proveedor no responde (demora > 20 s).
+	 * Inyecta una latencia controlada de 25 000 ms en el conector (Toxiproxy) superior al límite
+	 * configurado de 20 000 ms en Gateway (gateway.yml) y verifica que Gateway aplica el timeout.
+	 */
+	@TestCaseId("TC-08")
+	@Test
+	public void tc08_shouldApplyGatewayTimeoutWhenAccountServiceExceeds20Seconds() throws Exception {
+		Latency latencyToxic = null;
+		try {
+			latencyToxic = env.getGatewayToAccountProxy()
+					.toxics()
+					.latency("tc08-timeout-delay", ToxicDirection.DOWNSTREAM, 25_000L);
+
+			HttpResponse response = env.sendToGateway("GET", "/accounts/demo", null, 45_000);
+			String gatewayLogs = waitForLogContaining(env::getGatewayLogs, response.traceId, 5_000);
+			String providerLogs = waitForLogContaining(env::getAccountServiceLogs, response.traceId, 5_000);
+
+			System.out.printf("[TC-08] Latency 25000ms -> status=%d duration=%dms traceId=%s body=%s%n",
+					response.statusCode, response.durationMs, response.traceId, response.body);
+			System.out.println("[TC-08] Gateway log evidence for traceId " + response.traceId + ":\n"
+					+ extractMatchingLines(gatewayLogs, response.traceId));
+
+			// 1. Gateway corta la espera por timeout sin devolver datos de la cuenta
+			assertTrue("Gateway debe responder error 5xx al exceder timeout (observado: " + response.statusCode + ")",
+					response.statusCode >= 500);
+			assertFalse("No deben entregarse datos de cuenta tras timeout",
+					response.body.contains("\"demo note\"") || response.body.contains("\"Salary\""));
+
+			// 2. Confirmar el límite efectivo de timeout (gateway.yml configura 20 000 ms)
+			assertTrue("La espera debe acercarse al timeout efectivo de ~20s y cortar antes de los 25s inyectados (observado: "
+							+ response.durationMs + "ms)",
+					response.durationMs >= 18_000L && response.durationMs < 24_500L);
+
+			// 3. Oráculo en ambos lados: Gateway registró timeout y Account Service sí recibió la solicitud demorada
+			assertTrue("Gateway debe registrar el traceId del timeout en sus logs",
+					gatewayLogs.contains(response.traceId));
+			assertTrue("Account Service debe mostrar en logs que recibió la petición cuya respuesta fue retenida en el conector",
+					containsLineWithAll(providerLogs, response.traceId, "GET", "/accounts/demo"));
+		} finally {
+			if (latencyToxic != null) {
+				latencyToxic.remove();
+			}
+			env.restoreConnectorLink();
+		}
+	}
+
+	/**
+	 * TC-09 — Inyección de fallo: conexión interrumpida entre Gateway y Account Service.
+	 * Deshabilita el enlace TCP en el conector (Toxiproxy) y verifica que el Gateway informe un fallo
+	 * de conexión mientras del lado de Account Service NO se registra ninguna solicitud completada.
+	 */
+	@TestCaseId("TC-09")
+	@Test
+	public void tc09_shouldReportConnectionErrorAndNotReachProviderWhenLinkIsCut() throws Exception {
+		try {
+			env.getGatewayToAccountProxy().disable();
+			assertFalse("El enlace del conector debe estar deshabilitado antes de enviar la solicitud",
+					env.getGatewayToAccountProxy().isEnabled());
+
+			HttpResponse response = env.sendToGateway("GET", "/accounts/demo", null, 30_000);
+			String gatewayLogs = waitForLogContaining(env::getGatewayLogs, response.traceId, 5_000);
+			// Pausa breve para asegurar que cualquier log eventual en Account Service hubiera sido escrito
+			Thread.sleep(500);
+			String providerLogs = env.getAccountServiceLogs();
+
+			System.out.printf("[TC-09] Link cut -> status=%d duration=%dms traceId=%s body=%s%n",
+					response.statusCode, response.durationMs, response.traceId, response.body);
+			System.out.println("[TC-09] Gateway log evidence for traceId " + response.traceId + ":\n"
+					+ extractMatchingLines(gatewayLogs, response.traceId));
+			System.out.printf("[TC-09] Provider received traceId %s? %s%n",
+					response.traceId, providerLogs.contains(response.traceId));
+
+			// 1. Oráculo lado consumidor (Gateway)
+			assertTrue("Gateway debe informar fallo 5xx al cortarse la conexión (observado: " + response.statusCode + ")",
+					response.statusCode >= 500);
+			assertFalse("No deben devolverse datos de cuenta durante la interrupción de red",
+					response.body.contains("\"demo note\"") || response.body.contains("\"Salary\""));
+			assertTrue("Gateway debe registrar el fallo en sus logs para traceId " + response.traceId,
+					gatewayLogs.contains(response.traceId));
+
+			// 2. Oráculo lado proveedor (Account Service): NO debe haber recibido la solicitud
+			assertFalse("Account Service NO debe registrar ni completar la solicitud durante el corte de red",
+					providerLogs.contains(response.traceId));
+		} finally {
+			env.restoreConnectorLink();
+		}
 	}
 
 	private static String findConfigProperty(JsonNode configResponse, String propertyName) {
