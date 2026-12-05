@@ -387,6 +387,29 @@ public class Se4IntegrationEnvironment {
 		return "http://" + authStub.getHost() + ":" + authStub.getMappedPort(AUTH_PORT);
 	}
 
+	public String getConfigServerBaseUrl() {
+		return "http://" + configServer.getHost() + ":" + configServer.getMappedPort(8888);
+	}
+
+	public JsonNode fetchServiceConfig(String appName) throws IOException {
+		String urlString = getConfigServerBaseUrl() + "/" + appName + "/default";
+		HttpURLConnection conn = (HttpURLConnection) new URL(urlString).openConnection();
+		conn.setRequestMethod("GET");
+		conn.setConnectTimeout(10_000);
+		conn.setReadTimeout(10_000);
+		String basic = java.util.Base64.getEncoder()
+				.encodeToString(("user:" + PASSWORD).getBytes(StandardCharsets.UTF_8));
+		conn.setRequestProperty("Authorization", "Basic " + basic);
+		int status = conn.getResponseCode();
+		InputStream is = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+		String body = is != null ? readAll(is) : "";
+		conn.disconnect();
+		if (status != 200) {
+			throw new IllegalStateException("Config Server retornó HTTP " + status + " para " + appName + ": " + body);
+		}
+		return MAPPER.readTree(body);
+	}
+
 	public String getGatewayLogs() {
 		return gateway != null ? gateway.getLogs() : "";
 	}

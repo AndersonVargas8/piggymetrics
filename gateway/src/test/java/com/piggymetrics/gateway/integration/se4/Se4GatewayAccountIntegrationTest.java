@@ -14,9 +14,13 @@ import org.junit.Test;
 import org.junit.runners.MethodSorters;
 
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -158,6 +162,108 @@ public class Se4GatewayAccountIntegrationTest {
 				assertNull("Caso inválido " + c.label + " NO debe crear documento en MongoDB", savedDoc);
 			}
 		}
+	}
+
+	/**
+	 * TC-06 — Prueba de contrato verificada en consumidor (API Gateway / Zuul) y proveedor (Account Service).
+	 * Compara la ruta configurada en Zuul (/accounts/**, serviceId=account-service, stripPrefix=false)
+	 * contra el endpoint real del AccountController (GET /{name} bajo context-path /accounts) y valida
+	 * que método, ruta, Content-Type y representación JSON de Account coincidan en ambos lados.
+	 */
+	@TestCaseId("TC-06")
+	@Test
+	public void tc06_shouldSatisfyGetAccountsDemoContractOnBothConsumerAndProviderSides() throws Exception {
+		// 1. Verificación del contrato del lado CONSUMIDOR (configuración real de Zuul en Gateway)
+		JsonNode gatewayConfig = env.fetchServiceConfig("gateway");
+		String zuulPath = findConfigProperty(gatewayConfig, "zuul.routes.account-service.path");
+		String zuulServiceId = findConfigProperty(gatewayConfig, "zuul.routes.account-service.serviceId");
+		String zuulStripPrefix = findConfigProperty(gatewayConfig, "zuul.routes.account-service.stripPrefix");
+
+		assertEquals("/accounts/**", zuulPath);
+		assertEquals("account-service", zuulServiceId);
+		assertEquals("false", zuulStripPrefix);
+
+		HttpResponse consumerResp = env.sendToGateway("GET", "/accounts/demo", null, 15_000);
+		assertEquals("Consumidor (Gateway) debe recibir HTTP 200", 200, consumerResp.statusCode);
+		assertNotNull("Consumidor debe recibir Content-Type", consumerResp.contentType);
+		assertTrue("Content-Type del consumidor debe ser JSON",
+				consumerResp.contentType.toLowerCase().contains("application/json"));
+
+		// Confirmar en los logs del proveedor que el consumidor envió exactamente GET /accounts/demo
+		String providerLogs = waitForLogContaining(env::getAccountServiceLogs, consumerResp.traceId, 5_000);
+		assertTrue("El conector debe entregar GET /accounts/demo conservando el prefijo",
+				containsLineWithAll(providerLogs, consumerResp.traceId, "GET", "/accounts/demo"));
+
+		// 2. Verificación del contrato del lado PROVEEDOR (context-path + llamada directa a AccountController)
+		JsonNode accountConfig = env.fetchServiceConfig("account-service");
+		String contextPath = findConfigProperty(accountConfig, "server.servlet.context-path");
+		assertEquals("/accounts", contextPath);
+
+		HttpResponse providerResp = env.sendDirectToAccountService("GET", "/accounts/demo", null, 15_000);
+		assertEquals("Proveedor (Account Service directo) debe responder HTTP 200", 200, providerResp.statusCode);
+		assertNotNull("Proveedor debe responder Content-Type", providerResp.contentType);
+		assertTrue("Content-Type del proveedor debe ser JSON",
+				providerResp.contentType.toLowerCase().contains("application/json"));
+
+		// 3. Verificación del esquema JSON de Account en ambos lados y equivalencia exacta
+		JsonNode consumerJson = MAPPER.readTree(consumerResp.body);
+		JsonNode providerJson = MAPPER.readTree(providerResp.body);
+
+		Set<String> expectedTopFields = new HashSet<>(Arrays.asList(
+				"name", "lastSeen", "incomes", "expenses", "saving", "note"));
+		Set<String> consumerFields = fieldNamesOf(consumerJson);
+		Set<String> providerFields = fieldNamesOf(providerJson);
+
+		System.out.printf("[TC-06] Consumer (Gateway Zuul): route=%s -> serviceId=%s stripPrefix=%s | GET /accounts/demo -> status=%d contentType=%s fields=%s%n",
+				zuulPath, zuulServiceId, zuulStripPrefix, consumerResp.statusCode, consumerResp.contentType, consumerFields);
+		System.out.printf("[TC-06] Provider (AccountService): contextPath=%s | GET /accounts/demo -> status=%d contentType=%s fields=%s%n",
+				contextPath, providerResp.statusCode, providerResp.contentType, providerFields);
+
+		assertEquals("Los campos JSON del consumidor deben coincidir con el contrato Account",
+				expectedTopFields, consumerFields);
+		assertEquals("Los campos JSON del proveedor deben coincidir con el contrato Account",
+				expectedTopFields, providerFields);
+		assertEquals("La representación Account entregada por Gateway debe ser idéntica a la del proveedor",
+				providerJson, consumerJson);
+
+		// Validar sub-estructura de saving e items del contrato
+		assertEquals("demo", providerJson.get("name").asText());
+		assertTrue("incomes debe ser arreglo JSON", providerJson.get("incomes").isArray());
+		assertTrue("expenses debe ser arreglo JSON", providerJson.get("expenses").isArray());
+		assertFalse("incomes de demo no debe estar vacío", providerJson.get("incomes").size() == 0);
+		assertTrue("saving debe ser objeto JSON", providerJson.get("saving").isObject());
+
+		Set<String> expectedSavingFields = new HashSet<>(Arrays.asList(
+				"amount", "currency", "interest", "deposit", "capitalization"));
+		assertEquals("saving debe respetar todos los campos del contrato",
+				expectedSavingFields, fieldNamesOf(providerJson.get("saving")));
+
+		Set<String> expectedItemFields = new HashSet<>(Arrays.asList(
+				"title", "amount", "currency", "period", "icon"));
+		assertEquals("Cada item de incomes debe respetar los campos del contrato",
+				expectedItemFields, fieldNamesOf(providerJson.get("incomes").get(0)));
+	}
+
+	private static String findConfigProperty(JsonNode configResponse, String propertyName) {
+		JsonNode sources = configResponse.get("propertySources");
+		if (sources != null && sources.isArray()) {
+			for (JsonNode ps : sources) {
+				JsonNode source = ps.get("source");
+				if (source != null && source.has(propertyName)) {
+					return source.get(propertyName).asText();
+				}
+			}
+		}
+		return null;
+	}
+
+	private static Set<String> fieldNamesOf(JsonNode node) {
+		Set<String> names = new HashSet<>();
+		Iterator<String> it = node.fieldNames();
+		while (it.hasNext()) {
+			names.add(it.next());
+		}
+		return names;
 	}
 
 	private static String makeString(String prefix, int exactLength) {
