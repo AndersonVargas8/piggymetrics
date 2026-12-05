@@ -14,6 +14,7 @@ import org.bson.Document;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.wait.strategy.Wait;
+import org.testcontainers.images.builder.Transferable;
 import org.testcontainers.utility.DockerImageName;
 
 import java.io.ByteArrayOutputStream;
@@ -80,6 +81,8 @@ public class Se4IntegrationEnvironment {
 		network = Network.newNetwork();
 
 		// 1. Config Server (requerido por fail-fast: true en bootstrap.yml de gateway y account-service)
+		// Soporta opcionalmente -Dse4.defect=D1|D2|D3 únicamente para los experimentos de detección de defectos (Sección 3.5).
+		String injectedDefect = System.getProperty("se4.defect", "").trim().toUpperCase();
 		configServer = new GenericContainer<>(DockerImageName.parse("sqshq/piggymetrics-config:latest"))
 				.withNetwork(network)
 				.withNetworkAliases("config")
@@ -89,6 +92,7 @@ public class Se4IntegrationEnvironment {
 						.forPort(8888)
 						.forStatusCode(200)
 						.withStartupTimeout(Duration.ofSeconds(120)));
+		applyConfigDefectIfRequested(configServer, injectedDefect);
 		configServer.start();
 
 		// 2. Eureka Registry (parte real del conector Zuul/Ribbon -> account-service)
@@ -180,7 +184,93 @@ public class Se4IntegrationEnvironment {
 						.withStartupTimeout(Duration.ofSeconds(120)));
 		gateway.start();
 
-		waitUntilAccountServiceRoutableViaGateway();
+		// Si se inyectó el defecto D1 (stripPrefix=true), /accounts/demo fallará por diseño: solo esperamos registro en Eureka
+		if ("D1".equals(injectedDefect)) {
+			waitUntilAccountServiceRegisteredInEureka();
+		} else {
+			waitUntilAccountServiceRoutableViaGateway();
+		}
+	}
+
+	private void applyConfigDefectIfRequested(GenericContainer<?> cfg, String defectId) {
+		if (defectId.isEmpty() || "NONE".equals(defectId)) {
+			return;
+		}
+		String mutatedGatewayYml;
+		if ("D1".equals(defectId)) {
+			// Defecto D1: Zuul recorta el prefijo /accounts al reenviar hacia account-service (stripPrefix: true)
+			mutatedGatewayYml = baseGatewayYml(20000, 20000, true, "");
+		} else if ("D2".equals(defectId)) {
+			// Defecto D2: Timeout de lectura reducido de 20 000 ms a 5 000 ms solo del lado Gateway (Ribbon/Hystrix)
+			mutatedGatewayYml = baseGatewayYml(5000, 5000, false, "");
+		} else if ("D3".equals(defectId)) {
+			// Defecto D3: Zuul bloquea cabeceras sensibles (Authorization, Cookie, Set-Cookie) en /accounts/**
+			mutatedGatewayYml = baseGatewayYml(20000, 20000, false, "Cookie,Set-Cookie,Authorization");
+		} else {
+			throw new IllegalArgumentException("Defecto no soportado para se4.defect: " + defectId);
+		}
+		System.out.println("[ADEQUACY-DEFECT] Inyectando defecto de interacción " + defectId + " en config-server (gateway.yml)");
+		cfg.withCopyToContainer(Transferable.of(mutatedGatewayYml.getBytes(StandardCharsets.UTF_8)), "/defect-config/gateway.yml");
+		// En Spring Cloud Config (perfil native), las ubicaciones posteriores tienen mayor precedencia
+		cfg.withCommand("java", "-Xmx200m", "-jar", "/app/config.jar",
+				"--spring.cloud.config.server.native.search-locations=classpath:/shared,file:/defect-config/");
+	}
+
+	private static String baseGatewayYml(int hystrixTimeoutMs, int ribbonReadTimeoutMs, boolean stripPrefix, String sensitiveHeaders) {
+		return "hystrix:\n"
+				+ "  command:\n"
+				+ "    default:\n"
+				+ "      execution:\n"
+				+ "        isolation:\n"
+				+ "          thread:\n"
+				+ "            timeoutInMilliseconds: " + hystrixTimeoutMs + "\n\n"
+				+ "ribbon:\n"
+				+ "  ReadTimeout: " + ribbonReadTimeoutMs + "\n"
+				+ "  ConnectTimeout: 20000\n\n"
+				+ "zuul:\n"
+				+ "  ignoredServices: '*'\n"
+				+ "  host:\n"
+				+ "    connect-timeout-millis: 20000\n"
+				+ "    socket-timeout-millis: " + ribbonReadTimeoutMs + "\n"
+				+ "  routes:\n"
+				+ "    auth-service:\n"
+				+ "      path: /uaa/**\n"
+				+ "      url: http://auth-service:5000\n"
+				+ "      stripPrefix: false\n"
+				+ "      sensitiveHeaders:\n"
+				+ "    account-service:\n"
+				+ "      path: /accounts/**\n"
+				+ "      serviceId: account-service\n"
+				+ "      stripPrefix: " + stripPrefix + "\n"
+				+ "      sensitiveHeaders: " + sensitiveHeaders + "\n"
+				+ "    statistics-service:\n"
+				+ "      path: /statistics/**\n"
+				+ "      serviceId: statistics-service\n"
+				+ "      stripPrefix: false\n"
+				+ "      sensitiveHeaders:\n"
+				+ "    notification-service:\n"
+				+ "      path: /notifications/**\n"
+				+ "      serviceId: notification-service\n"
+				+ "      stripPrefix: false\n"
+				+ "      sensitiveHeaders:\n\n"
+				+ "server:\n"
+				+ "  port: 4000\n";
+	}
+
+	private void waitUntilAccountServiceRegisteredInEureka() throws Exception {
+		long deadline = System.currentTimeMillis() + 90_000L;
+		while (System.currentTimeMillis() < deadline) {
+			try {
+				HttpResponse eurekaResp = sendHttp("GET", getEurekaBaseUrl() + "/eureka/apps/ACCOUNT-SERVICE", null, null, 5_000);
+				if (eurekaResp.statusCode == 200 && eurekaResp.body.contains("UP")) {
+					Thread.sleep(5_000); // Dar tiempo a Ribbon en Gateway para refrescar el registro
+					return;
+				}
+			} catch (Exception ignored) {
+			}
+			Thread.sleep(2000);
+		}
+		throw new IllegalStateException("ACCOUNT-SERVICE no apareció UP en Eureka");
 	}
 
 	private GenericContainer<?> createAccountServiceContainer() {

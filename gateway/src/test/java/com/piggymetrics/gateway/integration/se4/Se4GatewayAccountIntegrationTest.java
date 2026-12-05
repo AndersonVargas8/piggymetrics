@@ -180,10 +180,15 @@ public class Se4GatewayAccountIntegrationTest {
 		String zuulPath = findConfigProperty(gatewayConfig, "zuul.routes.account-service.path");
 		String zuulServiceId = findConfigProperty(gatewayConfig, "zuul.routes.account-service.serviceId");
 		String zuulStripPrefix = findConfigProperty(gatewayConfig, "zuul.routes.account-service.stripPrefix");
+		String zuulSensitiveHeaders = findConfigProperty(gatewayConfig, "zuul.routes.account-service.sensitiveHeaders");
 
 		assertEquals("/accounts/**", zuulPath);
 		assertEquals("account-service", zuulServiceId);
 		assertEquals("false", zuulStripPrefix);
+		// Fortalecimiento tras experimento D3 (Adecuación 3.5): sensitiveHeaders debe quedar vacío para reenviar Authorization
+		assertTrue("sensitiveHeaders en /accounts/** debe estar vacío para no bloquear Authorization (observado: '"
+						+ zuulSensitiveHeaders + "')",
+				zuulSensitiveHeaders == null || zuulSensitiveHeaders.trim().isEmpty());
 
 		HttpResponse consumerResp = env.sendToGateway("GET", "/accounts/demo", null, 15_000);
 		assertEquals("Consumidor (Gateway) debe recibir HTTP 200", 200, consumerResp.statusCode);
