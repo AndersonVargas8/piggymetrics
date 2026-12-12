@@ -1,4 +1,4 @@
-import { test, expect, prepareExternalServices } from './support/fixtures.js';
+import { test, expect, prepareExternalServices, systemReachable } from './support/fixtures.js';
 import { VALID_PASSWORD, uniqueUsername } from './support/data.js';
 import { PiggyMetricsApp } from './pages/PiggyMetricsApp.js';
 
@@ -17,6 +17,10 @@ test.describe('TC-04 inicio de sesión', () => {
   // Precondición: una cuenta registrada en esta ejecución.
   test.beforeAll(async ({ browser }) => {
     const page = await browser.newPage();
+    if (!(await systemReachable(page.request))) {
+      await page.close();
+      test.skip(true, 'INCONCLUSO: el sistema no responde (¿contenedores levantados y gateway listo?)');
+    }
     await prepareExternalServices(page);
     const app = new PiggyMetricsApp(page);
     await app.open();

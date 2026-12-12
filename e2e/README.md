@@ -22,6 +22,8 @@ RATES=live npx playwright test               # con la API de tasas real (reprodu
 
 En Windows (PowerShell), el último comando se escribe `$env:RATES="live"; npx playwright test`.
 
+**Si los casos salen como omitidos (INCONCLUSO) o aparece `net::ERR_SOCKET_NOT_CONNECTED`:** el gateway todavía no responde. Después de `docker compose up`, los servicios de Spring tardan 2-3 minutos en arrancar. Antes de ejecutar, comprueba que `curl -s -o /dev/null -w '%{http_code}' http://localhost/` devuelva `200`, o que `http://localhost/` cargue en el navegador.
+
 ## Estructura
 
 | Archivo | Contenido |

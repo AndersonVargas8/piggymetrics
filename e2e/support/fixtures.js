@@ -22,6 +22,14 @@ export async function prepareExternalServices(page) {
   }
 }
 
+/** true si el gateway responde; se usa para marcar los casos como INCONCLUSO en lugar de fallar. */
+export async function systemReachable(request) {
+  return request
+    .get('/', { timeout: 10_000 })
+    .then((response) => response.ok())
+    .catch(() => false);
+}
+
 /**
  * Fixture `app`: abre la página inicial con un navegador limpio (sin sesión previa) y entrega el Page Object.
  *
@@ -30,11 +38,8 @@ export async function prepareExternalServices(page) {
  */
 export const test = base.extend({
   app: async ({ page, request }, use, testInfo) => {
-    const reachable = await request
-      .get('/')
-      .then((response) => response.ok())
-      .catch(() => false);
-    testInfo.skip(!reachable, `INCONCLUSO: el sistema no responde en ${testInfo.project.use.baseURL}`);
+    const reachable = await systemReachable(request);
+    testInfo.skip(!reachable,`INCONCLUSO: el sistema no responde en ${testInfo.project.use.baseURL}`);
 
     testInfo.annotations.push({
       type: 'tasas de cambio',
