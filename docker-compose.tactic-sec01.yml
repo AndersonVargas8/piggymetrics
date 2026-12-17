@@ -1,0 +1,5 @@
+version: '2.1'
+services:
+  gateway:
+    build: gateway
+    image: piggymetrics-gateway-sec01-tactic:local
